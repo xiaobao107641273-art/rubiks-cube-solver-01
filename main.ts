@@ -2,8 +2,10 @@
 //
 // My own implementation of Herbert Kociemba's two-phase algorithm, written from scratch for this
 // bounty: a cubie model, Kociemba coordinates with move and pruning tables built at start-up, an
-// iterative-deepening two-phase search, run in three orientations of the cube (and on the inverse
-// cube) under a fixed node budget, keeping the shortest solution found.
+// iterative-deepening two-phase search, run in three orientations of the cube and on the inverse
+// of each (six searches sharing one node pool), keeping the shortest solution found. Phase 1 is
+// pruned by three exact tables: slice with twist, slice with flip, and — near the pruning
+// boundary, where its lookup pays — twist with flip, the exact joint orientation distance.
 //
 // Deterministic by construction: the search is cut off by counted nodes, never by the clock; it
 // reads no clock, no environment variable (besides the kit's MAKEFUN_INPUT_DIR /
@@ -421,6 +423,32 @@ function pruningTable(size, moves, trans) {
   return table;
 }
 
+/** The phase-1 orientation table: the exact distance to solve both orientations together,
+ *  indexed twist * N_FLIP + flip (N_FLIP is 2048, so the split is a shift and a mask).
+ *  A dedicated breadth-first search: the generic pruningTable would redo the index split
+ *  for every one of the 80 million transitions. */
+function twistFlipTable(twistMove, flipMove) {
+  const table = new Uint8Array(N_TWIST * N_FLIP).fill(255);
+  table[0] = 0;
+  const queue = new Int32Array(N_TWIST * N_FLIP);
+  let head = 0, tail = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const i = queue[head++];
+    const d = table[i] + 1;
+    const tRow = (i >> 11) * 18;
+    const fRow = (i & 2047) * 18;
+    for (let m = 0; m < 18; m++) {
+      const j = twistMove[tRow + m] * N_FLIP + flipMove[fRow + m];
+      if (table[j] === 255) {
+        table[j] = d;
+        queue[tail++] = j;
+      }
+    }
+  }
+  return table;
+}
+
 /** Build every table once. */
 function buildTables() {
   const T = {};
@@ -470,6 +498,7 @@ function buildTables() {
     const c = (i / 2 / N_SLICE2) | 0;
     return (T.URFtoDLF[c * 18 + m] * N_SLICE2 + T.FRtoBR[slice * 18 + m]) * 2 + PARITY_MOVE[parity][m];
   });
+  T.twistFlip = twistFlipTable(T.twist, T.flip);
   T.sliceURtoDFParity = pruningTable(N_SLICE2 * N_URtoDF * 2, MOVES2, (i, m) => {
     const parity = i % 2;
     const slice = ((i / 2) | 0) % N_SLICE2;
@@ -498,25 +527,22 @@ function solveCube(T, cube, { maxLength = 22, nodeLimit = 1000000, leafCap = 100
   const urtoul0 = permGet(cube.ep, 0, 2, false);
   const ubtodf0 = permGet(cube.ep, 3, 5, false);
 
+  // Table references hoisted into locals: the recursive search below reads them at every
+  // node, and local variables are faster to reach than properties of T.
+  const tFlip = T.flip, tTwist = T.twist, tFR = T.FRtoBR;
+  const tURF = T.URFtoDLF, tURDF = T.URtoDF, tURUL = T.URtoUL, tUBDF = T.UBtoDF;
+  const tMerge = T.merge;
+  const pSliceFlip = T.sliceFlip, pSliceTwist = T.sliceTwist;
+  const pTwistFlip = T.twistFlip;
+  const pURDF = T.sliceURtoDFParity, pURF = T.sliceURFtoDLFParity;
+
   const path = new Int8Array(64);
   let best = null;
   let bestLen = maxLength + 1;
   let spent = 0;
   let stop = false;
-  // Nodes spent inside the current phase-1 leaf's phase-2 tries: a leaf whose phase 2 does not
-  // settle quickly is abandoned, so the budget reaches many more phase-1 endpoints instead of
-  // grinding on one hopeless leaf. (A solution at the pruning bound, when one exists, is
-  // usually found within a few hundred nodes.)
   let leafStart = 0;
   let leafAbort = false;
-
-  const dist1 = (flip, twist, slice) =>
-    Math.max(T.sliceFlip[N_SLICE * flip + slice], T.sliceTwist[N_SLICE * twist + slice]);
-  const dist2 = (urtodf, urftodlf, frtobr, parity) =>
-    Math.max(
-      T.sliceURtoDFParity[(N_SLICE2 * urtodf + frtobr) * 2 + parity],
-      T.sliceURFtoDLFParity[(N_SLICE2 * urftodlf + frtobr) * 2 + parity],
-    );
 
   function phase2(depth, togo, urtodf, urftodlf, frtobr, parity, last) {
     if (++spent > nodeLimit) {
@@ -527,13 +553,15 @@ function solveCube(T, cube, { maxLength = 22, nodeLimit = 1000000, leafCap = 100
       leafAbort = true;
       return false;
     }
-    if (togo === 0) return dist2(urtodf, urftodlf, frtobr, parity) === 0;
-    if (dist2(urtodf, urftodlf, frtobr, parity) > togo) return false;
+    const a = pURDF[(N_SLICE2 * urtodf + frtobr) * 2 + parity];
+    if (togo === 0) return a === 0 && pURF[(N_SLICE2 * urftodlf + frtobr) * 2 + parity] === 0;
+    const b = pURF[(N_SLICE2 * urftodlf + frtobr) * 2 + parity];
+    if ((a > b ? a : b) > togo) return false;
     const next = NEXT2[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      if (phase2(depth + 1, togo - 1, T.URtoDF[urtodf * 18 + m], T.URFtoDLF[urftodlf * 18 + m], T.FRtoBR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
+      if (phase2(depth + 1, togo - 1, tURDF[urtodf * 18 + m], tURF[urftodlf * 18 + m], tFR[frtobr * 18 + m], PARITY_MOVE[parity][m], (m / 3) | 0)) return true;
       if (stop || leafAbort) return false;
     }
     return false;
@@ -547,16 +575,18 @@ function solveCube(T, cube, { maxLength = 22, nodeLimit = 1000000, leafCap = 100
     let ubtodf = ubtodf0;
     for (let i = 0; i < d1; i++) {
       const m = path[i];
-      urftodlf = T.URFtoDLF[urftodlf * 18 + m];
-      frtobr = T.FRtoBR[frtobr * 18 + m];
+      urftodlf = tURF[urftodlf * 18 + m];
+      frtobr = tFR[frtobr * 18 + m];
       parity = PARITY_MOVE[parity][m];
-      urtoul = T.URtoUL[urtoul * 18 + m];
-      ubtodf = T.UBtoDF[ubtodf * 18 + m];
+      urtoul = tURUL[urtoul * 18 + m];
+      ubtodf = tUBDF[ubtodf * 18 + m];
     }
-    const urtodf = T.merge[urtoul * 336 + ubtodf];
+    const urtodf = tMerge[urtoul * 336 + ubtodf];
     if (urtodf < 0) return;
     const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    const d2min = dist2(urtodf, urftodlf, frtobr, parity);
+    const a = pURDF[(N_SLICE2 * urtodf + frtobr) * 2 + parity];
+    const b = pURF[(N_SLICE2 * urftodlf + frtobr) * 2 + parity];
+    const d2min = a > b ? a : b;
     leafStart = spent;
     leafAbort = false;
     for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
@@ -574,16 +604,26 @@ function solveCube(T, cube, { maxLength = 22, nodeLimit = 1000000, leafCap = 100
       stop = true;
       return;
     }
+    const a = pSliceFlip[N_SLICE * flip + slice];
+    const b = pSliceTwist[N_SLICE * twist + slice];
+    let h = a > b ? a : b;
     if (togo === 0) {
-      if (dist1(flip, twist, slice) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
+      if (h === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (h > togo) return;
+    // Near the pruning boundary, the joint orientation table can still cut this subtree;
+    // far from the boundary its lookup is not worth the cache miss.
+    if (h >= togo - 1) {
+      const c = pTwistFlip[twist * N_FLIP + flip];
+      if (c > h) h = c;
+      if (h > togo) return;
+    }
     const next = NEXT1[last];
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], (T.FRtoBR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
+      phase1(depth + 1, togo - 1, tFlip[flip * 18 + m], tTwist[twist * 18 + m], (tFR[slice * 24 * 18 + m] / 24) | 0, (m / 3) | 0);
       if (stop) return;
     }
   }
@@ -605,9 +645,11 @@ const AXES = [
   { name: 'LR', perm: [42, 39, 36, 43, 40, 37, 44, 41, 38, 6, 3, 0, 7, 4, 1, 8, 5, 2, 24, 21, 18, 25, 22, 19, 26, 23, 20, 15, 12, 9, 16, 13, 10, 17, 14, 11, 33, 30, 27, 34, 31, 28, 35, 32, 29, 47, 50, 53, 46, 49, 52, 45, 48, 51], rhoInv: [4, 0, 2, 1, 3, 5] },
 ];
 
-// Node budget per cube, split over the orientations (plus the inverse cube, which costs one
-// more share). Tuned so a set of 10 runs in about a third of the 60 s wall on one CPU.
-const NODES_PER_CUBE = 24000000;
+// Node budget per cube, shared by the six searches (three orientations and their inverses);
+// a search that finishes early leaves its nodes to the ones after it. Tuned so a set of 10
+// runs in about half of the 60 s wall on one CPU, with the joint orientation table keeping
+// the phase-1 trees small enough that the budget is rarely the binding constraint.
+const NODES_PER_CUBE = 40000000;
 const MAX_LENGTH = 22;
 
 /** Translate a solution found in the renamed frame back to the cube as given. */
@@ -625,27 +667,26 @@ function solveOne(T, facelets, nodeBudget) {
   for (const ax of AXES) {
     const rotated = ax.perm === null ? facelets : rotateFacelets(facelets, ax.perm);
     const cube = parseFacelets(rotated);
-    if (cube !== null) shares.push({ cube, back: (moves) => translateBack(moves, ax.rhoInv) });
-  }
-  const base = parseFacelets(facelets);
-  if (base !== null) {
+    if (cube === null) continue;
+    shares.push({ cube, back: (moves) => translateBack(moves, ax.rhoInv) });
     shares.push({
-      cube: base.inverse(),
-      back: (moves) => moves.reverse().map(inverseMove),
+      cube: cube.inverse(),
+      back: (moves) => translateBack(moves.slice().reverse().map(inverseMove), ax.rhoInv),
     });
   }
-  const perShare = Math.max(50000, (nodeBudget / shares.length) | 0);
   let best = null;
   let remaining = nodeBudget;
-  for (const s of shares) {
+  for (let si = 0; si < shares.length; si++) {
     if (best !== null && best.length <= 14) break;
-    const limit = Math.min(perShare, remaining);
+    // Water-filling: each share may spend an equal slice of what is left, so nodes a
+    // share does not use flow to the shares after it instead of going to waste.
+    const limit = Math.min(remaining, Math.max(50000, Math.ceil(remaining / (shares.length - si))));
     if (limit <= 0) break;
     const maxLen = best === null ? MAX_LENGTH : best.length - 1;
-    const { moves, nodes } = solveCube(T, s.cube, { maxLength: maxLen, nodeLimit: limit });
+    const { moves, nodes } = solveCube(T, shares[si].cube, { maxLength: maxLen, nodeLimit: limit });
     remaining -= nodes;
     if (moves !== null) {
-      const back = s.back(moves);
+      const back = shares[si].back(moves);
       if (best === null || back.length < best.length) best = back;
     }
   }
